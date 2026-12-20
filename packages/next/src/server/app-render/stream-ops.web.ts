@@ -82,7 +82,9 @@ export type FlightClientModules = Parameters<FlightRenderToReadableStream>[1]
  */
 export type FlightRenderOptions = NonNullable<
   Parameters<FlightRenderToReadableStream>[2]
->
+> & {
+  tee?: import('react-server-dom-webpack/client').FlightTee
+}
 
 export type FizzStreamResult = {
   stream: AnyStream
@@ -209,11 +211,16 @@ export function createWebInlinedDataStream(
   )
 }
 
+export type InlineRuntimePrefetch =
+  | ReadableStream<Uint8Array>
+  | Promise<Array<Uint8Array> | 'shell' | null>
+
 export function createNodeInlinedDataStream(
   _source: AnyStream,
   _nonce: string | undefined,
   _formState: unknown | null,
-  _externalBrowserRuntime = false
+  _externalBrowserRuntime = false,
+  _runtimePrefetch?: InlineRuntimePrefetch
 ): AnyStream {
   throw new Error('not implemented')
 }
@@ -259,7 +266,12 @@ export function renderToWebFlightStream(
   clientModules: FlightClientModules,
   opts: FlightRenderOptions
 ): AnyStream {
-  return ComponentMod.renderToReadableStream(payload, clientModules, opts)
+  const { tee: _tee, ...renderOptions } = opts ?? {}
+  return ComponentMod.renderToReadableStream(
+    payload,
+    clientModules,
+    renderOptions
+  )
 }
 
 export async function streamToString(stream: AnyStream): Promise<string> {
