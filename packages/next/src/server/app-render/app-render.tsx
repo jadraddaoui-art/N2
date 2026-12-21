@@ -258,6 +258,10 @@ import {
   printDebugThrownValueForProspectiveRender,
 } from './prospective-render-utils'
 import { runInSequentialTasks } from './app-render-render-utils'
+import {
+  releasePrerenderStores,
+  releaseRequestStoreCachesOnClose,
+} from './release-render-state'
 import { waitAtLeastOneReactRenderTask } from '../../lib/scheduler'
 import {
   getHmrRefreshHash,
@@ -1092,6 +1096,9 @@ async function generateStagedDynamicFlightRenderResultNode(
         clientModules,
         { onError, filterStackFrame }
       ) as Readable
+      if (startRuntimePrefetchRender) {
+        releaseRequestStoreCachesOnClose(sourceStream, requestStore)
+      }
 
       tapShellStaticBytes(
         sourceStream,
@@ -1132,6 +1139,7 @@ async function spawnRuntimePrefetchWithFilledCaches(
   requestStore: RequestStore,
   onError: (err: unknown) => string | undefined
 ): Promise<void> {
+  const prerenderStoresToRelease: Array<PrerenderStore> = []
   try {
     const { componentMod, getDynamicParamFromSegment } = ctx
     const { loaderTree } = componentMod.routeModule.userland
@@ -1162,7 +1170,8 @@ async function spawnRuntimePrefetchWithFilledCaches(
       // This path is only reached on the production Cache Components + Cached
       // Navigations renders (the staged Flight response and the HTML hydration
       // payload), which set up no React debug channel.
-      undefined
+      undefined,
+      prerenderStoresToRelease
     )
 
     await result.prelude.pipeTo(writable)
@@ -1174,6 +1183,8 @@ async function spawnRuntimePrefetchWithFilledCaches(
     } catch {
       // Writable may already be closed/errored.
     }
+  } finally {
+    releasePrerenderStores(prerenderStoresToRelease)
   }
 }
 
@@ -1541,6 +1552,7 @@ async function generateRuntimePrefetchResult(
       break
   }
 
+  const prerenderStoresToRelease: Array<PrerenderStore> = []
   await prospectiveRuntimeServerPrerender(
     ctx,
     getFinalStageForRuntimePrerenderMode(mode),
@@ -1549,8 +1561,9 @@ async function generateRuntimePrefetchResult(
     rootParams,
     requestStore.headers,
     requestStore.cookies,
-    requestStore.draftMode
-  )
+    requestStore.draftMode,
+    prerenderStoresToRelease
+  ).finally(() => releasePrerenderStores(prerenderStoresToRelease))
 
   const debugChannel = setReactDebugChannel
     ? createWebDebugChannel()
@@ -1578,8 +1591,9 @@ async function generateRuntimePrefetchResult(
     requestStore.draftMode,
     onError,
     staleTimeIterable,
-    debugChannel?.serverSide
-  )
+    debugChannel?.serverSide,
+    prerenderStoresToRelease
+  ).finally(() => releasePrerenderStores(prerenderStoresToRelease))
 
   applyMetadataFromPrerenderResult(response, metadata, workStore)
   metadata.fetchMetrics = ctx.workStore.fetchMetrics
@@ -1595,7 +1609,8 @@ async function prospectiveRuntimeServerPrerender(
   rootParams: Params,
   headers: PrerenderStoreModernRuntime['headers'],
   cookies: PrerenderStoreModernRuntime['cookies'],
-  draftMode: PrerenderStoreModernRuntime['draftMode']
+  draftMode: PrerenderStoreModernRuntime['draftMode'],
+  prerenderStoresToRelease: Array<PrerenderStore>
 ) {
   const { implicitTags, renderOpts, workStore } = ctx
   const { ComponentMod } = renderOpts
@@ -1651,6 +1666,7 @@ async function prospectiveRuntimeServerPrerender(
     cookies: RequestCookiesAdapter.fresh(cookies),
     draftMode,
   }
+  prerenderStoresToRelease.push(initialServerPrerenderStore)
 
   const { clientModules } = getClientReferenceManifest()
 
@@ -1779,7 +1795,8 @@ async function finalRuntimeServerPrerender(
   draftMode: PrerenderStoreModernRuntime['draftMode'],
   onError: (err: unknown) => string | undefined,
   staleTimeIterable: StaleTimeIterable,
-  debugChannel: RenderToReadableStreamServerOptions['debugChannel']
+  debugChannel: RenderToReadableStreamServerOptions['debugChannel'],
+  prerenderStoresToRelease: Array<PrerenderStore>
 ) {
   const { implicitTags, renderOpts } = ctx
   const { ComponentMod, experimental, isDebugDynamicAccesses } = renderOpts
@@ -1833,6 +1850,7 @@ async function finalRuntimeServerPrerender(
     cookies: RequestCookiesAdapter.fresh(cookies),
     draftMode,
   }
+  prerenderStoresToRelease.push(finalServerPrerenderStore)
 
   trackStaleTime(finalServerPrerenderStore, staleTimeIterable, selectStaleTime)
 
@@ -4004,6 +4022,9 @@ async function renderToStream(
                 filterStackFrame,
               }
             ) as Readable
+            if (startRuntimePrefetchRender) {
+              releaseRequestStoreCachesOnClose(stream, requestStore)
+            }
 
             tapShellStaticBytes(
               stream,
@@ -9288,6 +9309,8 @@ async function prerenderToStream(
   const { clientModules } = getClientReferenceManifest()
 
   let prerenderStore: PrerenderStore | null = null
+  // Released when this function returns or throws, see releasePrerenderStores.
+  const prerenderStoresToRelease: Array<PrerenderStore> = []
 
   let capturedHTTPErrorType: 'access-fallback' | 'redirect' | undefined
 
@@ -9478,6 +9501,7 @@ async function prerenderToStream(
         prerenderDataTracking: null,
         isFallbackUpgradeable: renderOpts.isFallbackUpgradeable === true,
       }
+      prerenderStoresToRelease.push(initialServerPayloadPrerenderStore)
 
       // We're not going to use the result of this render because the only time it could be used
       // is if it completes in a microtask and that's likely very rare for any non-trivial app
@@ -9519,6 +9543,7 @@ async function prerenderToStream(
         prerenderDataTracking: null,
         isFallbackUpgradeable: renderOpts.isFallbackUpgradeable === true,
       })
+      prerenderStoresToRelease.push(initialServerPrerenderStore)
 
       const initialPrerenderOptions = {
         filterStackFrame,
@@ -9647,6 +9672,7 @@ async function prerenderToStream(
           // Client prerenders don't track server param access
           varyParamsAccumulator: null,
         }
+        prerenderStoresToRelease.push(initialClientPrerenderStore)
 
         const pendingInitialClientResult = workUnitAsyncStorage.run(
           initialClientPrerenderStore,
@@ -9783,6 +9809,7 @@ async function prerenderToStream(
         prerenderDataTracking,
         isFallbackUpgradeable: renderOpts.isFallbackUpgradeable === true,
       }
+      prerenderStoresToRelease.push(finalServerPayloadPrerenderStore)
 
       const stageByteLengthsDeferred =
         createPromiseWithResolvers<Array<number>>()
@@ -9835,6 +9862,7 @@ async function prerenderToStream(
         prerenderDataTracking,
         isFallbackUpgradeable: renderOpts.isFallbackUpgradeable === true,
       })
+      prerenderStoresToRelease.push(finalServerPrerenderStore)
 
       trackStaleTime(
         finalServerPrerenderStore,
@@ -10067,6 +10095,7 @@ async function prerenderToStream(
         // Client prerenders don't track server param access
         varyParamsAccumulator: null,
       }
+      prerenderStoresToRelease.push(finalClientPrerenderStore)
 
       // In a static prerender, we don't know which kind of data caused a dynamic hole.
       const dynamicHoleKind = DynamicHoleKind.RuntimeOrDynamic
@@ -10656,6 +10685,7 @@ async function prerenderToStream(
         prerenderDataTracking: null,
         isFallbackUpgradeable: renderOpts.isFallbackUpgradeable === true,
       }
+      prerenderStoresToRelease.push(errorPrerenderStore)
 
       const errorRSCPayload = await workUnitAsyncStorage.run(
         errorPrerenderStore,
@@ -10740,6 +10770,7 @@ async function prerenderToStream(
           hmrRefreshHash: undefined,
           varyParamsAccumulator: null,
         }
+        prerenderStoresToRelease.push(errorClientPrerenderStore)
 
         const {
           prelude: unprocessedErrorHtmlStream,
@@ -11085,6 +11116,8 @@ async function prerenderToStream(
       }
       throw finalErr
     }
+  } finally {
+    releasePrerenderStores(prerenderStoresToRelease)
   }
 }
 
