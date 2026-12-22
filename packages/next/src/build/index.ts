@@ -3038,6 +3038,16 @@ export default async function build(
                             dir,
                             page,
                             originalAppPath,
+                            dynamicRouteHandler:
+                              bundler === Bundler.Turbopack &&
+                              !config.turbopack?.rules &&
+                              !config.experimental.swcPlugins?.length &&
+                              !isEdgeRuntime(pageRuntime) &&
+                              !isAppCacheComponentsEnabled &&
+                              originalAppPath &&
+                              isAppRouteRoute(originalAppPath)
+                                ? staticInfo?.dynamicRouteHandler
+                                : undefined,
                             isNativeRoute: nativeAppPaths.has(
                               originalAppPath || page
                             ),
