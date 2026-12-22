@@ -21,7 +21,7 @@ use crate::{
     emit_collect::CollectingModule,
     module::Module,
     module_graph::{
-        EntryAvailability, GraphTraversalAction, ModuleGraph,
+        GraphTraversalAction, ModuleGraph,
         chunk_group_info::{ChunkGroup, ChunkGroupEntry},
         module_batch::ModuleOrBatch,
         module_batches::ModuleBatchesGraph,
@@ -139,10 +139,9 @@ pub(super) type ChunkGroupStyles = Vec<Vec<ResolvedVc<Box<dyn ChunkableModule>>>
 /// When availability can't be proven, a group keeps its full list, which is always correct, just
 /// less compact:
 ///
-/// - Only async chunk groups and entry chunk groups with a declared availability are considered.
-///   The contexts of an async chunk group are the chunk groups that can emit its async loader,
-///   found by [`async_loader_parents`]. The only context of an entry chunk group is the declared
-///   one, see [`declared_entry_seeds`].
+/// - Only async chunk groups and nested entries are considered. The contexts of an async chunk
+///   group are the chunk groups that can emit its async loader, found by [`async_loader_parents`].
+///   The only context of a nested entry is its parent, see [`ChunkGroup::NestedEntry`].
 /// - An async chunk group that is also an explicit graph entry can be chunked from the root
 ///   availability by the caller, so it keeps its full list.
 /// - When the chunking context doesn't split async imports, async chunk groups are chunked inline
@@ -165,18 +164,26 @@ pub(super) async fn remove_styles_available_from_parents(
             chunk_groups.len()
         );
     }
-    let graph = module_graph.await?;
-    let entry_seeds = declared_entry_seeds(chunk_groups, graph.all_entry_availability());
-    // Only async chunk groups and entries with a declared availability can have modules removed.
+    let entry_parents = chunk_groups
+        .iter()
+        .map(|group| match group {
+            ChunkGroup::NestedEntry { parent, .. } if *parent >= chunk_groups.len() => {
+                bail!("the parent of a nested entry is out of range: {parent}")
+            }
+            ChunkGroup::NestedEntry { parent, .. } => Ok(Some(*parent)),
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Only async chunk groups and nested entries can have modules removed.
     let has_async_styles = chunk_groups
         .iter()
         .zip(styles.iter())
         .any(|(group, styles)| matches!(group, ChunkGroup::Async(_)) && !styles.is_empty());
-    let has_seeded_styles = entry_seeds
+    let has_nested_entry_styles = entry_parents
         .iter()
         .zip(styles.iter())
-        .any(|(seed, styles)| seed.is_some() && !styles.is_empty());
-    if !(has_async_styles || has_seeded_styles)
+        .any(|(parent, styles)| parent.is_some() && !styles.is_empty());
+    if !(has_async_styles || has_nested_entry_styles)
         || !chunking_context.chunk_loading().await?.can_split_async()
     {
         return Ok(());
@@ -194,7 +201,7 @@ pub(super) async fn remove_styles_available_from_parents(
         })
         .collect::<FxHashMap<_, _>>();
     let mut is_explicit_root = vec![false; chunk_groups.len()];
-    for entry in graph.all_chunk_group_entries() {
+    for entry in module_graph.await?.all_chunk_group_entries() {
         if let ChunkGroupEntry::Async(module) = entry
             && let Some(&index) = async_group_index.get(module)
         {
@@ -222,7 +229,7 @@ pub(super) async fn remove_styles_available_from_parents(
         &may_be_in_async_module,
         &is_explicit_root,
         &parents,
-        &entry_seeds,
+        &entry_parents,
         nested_async_availability,
     ) else {
         return Ok(());
@@ -238,65 +245,6 @@ pub(super) async fn remove_styles_available_from_parents(
     });
     drop(module_chunk_groups);
     Ok(())
-}
-
-/// For each chunk group (by index), the entry chunk group that is declared to be available whenever
-/// it is chunked (see [`crate::module_graph::GraphEntries::with_entry_availability`]).
-///
-/// A declaration is ignored when one of its chunk groups doesn't exist, when it names the same
-/// chunk group twice, or when another declaration for the same chunk group contradicts it.
-fn declared_entry_seeds<'a>(
-    chunk_groups: &[ChunkGroup],
-    declarations: impl Iterator<Item = &'a EntryAvailability>,
-) -> Vec<Option<usize>> {
-    let mut seeds = vec![None; chunk_groups.len()];
-    let mut declarations = declarations.peekable();
-    if declarations.peek().is_none() {
-        return seeds;
-    }
-    let entry_index = chunk_groups
-        .iter()
-        .enumerate()
-        .filter_map(|(index, group)| match group {
-            ChunkGroup::Entry(modules) => Some((modules.as_slice(), index)),
-            _ => None,
-        })
-        .collect::<FxHashMap<_, _>>();
-    resolve_seeds(
-        &mut seeds,
-        declarations.map(|declaration| {
-            (
-                entry_index.get(declaration.entry.as_slice()).copied(),
-                entry_index.get(declaration.available.as_slice()).copied(),
-            )
-        }),
-    );
-    seeds
-}
-
-/// Stores the seed of each `(chunk group, seed)` pair in `seeds`. See [`declared_entry_seeds`] for
-/// which pairs are ignored.
-fn resolve_seeds(
-    seeds: &mut [Option<usize>],
-    declarations: impl Iterator<Item = (Option<usize>, Option<usize>)>,
-) {
-    let mut rejected = FxHashSet::default();
-    for (entry, seed) in declarations {
-        let Some(entry) = entry else {
-            continue;
-        };
-        match seed {
-            Some(seed) if seed != entry && seeds[entry].is_none_or(|other| other == seed) => {
-                seeds[entry] = Some(seed);
-            }
-            _ => {
-                rejected.insert(entry);
-            }
-        }
-    }
-    for entry in rejected {
-        seeds[entry] = None;
-    }
 }
 
 /// For each chunk group (by index), the chunk groups that can emit the async loader of that chunk
@@ -392,8 +340,9 @@ pub(super) async fn async_loader_parents(
 /// For each chunk group (by index), the available chunk groups of each context the group is chunked
 /// in, or `None` when nothing may be removed from that group.
 ///
-/// - An entry chunk group with a seed has exactly one context, in which only the seed is available.
-///   What is available to the seed itself is not, because the caller doesn't pass it on.
+/// - A nested entry has exactly one context, in which only its parent (`entry_parents`) is
+///   available. What is available to the parent itself is not, because the caller doesn't pass it
+///   on.
 /// - Other than that, only async chunk groups that have parents and aren't explicit roots get
 ///   contexts.
 /// - The context through parent `P` makes `available(P) ∪ {P}` available. When nested async
@@ -413,7 +362,7 @@ fn chunking_contexts(
     may_be_in_async_module: &[bool],
     is_explicit_root: &[bool],
     parents: &[Vec<usize>],
-    entry_seeds: &[Option<usize>],
+    entry_parents: &[Option<usize>],
     nested_async_availability: bool,
 ) -> Option<Vec<Option<Vec<Bitset>>>> {
     let count = is_async.len();
@@ -427,12 +376,12 @@ fn chunking_contexts(
         groups
     };
 
-    let mut available = entry_seeds
+    let mut available = entry_parents
         .iter()
-        .map(|seed| {
+        .map(|parent| {
             let mut groups = Bitset::new();
-            if let Some(seed) = seed {
-                groups.insert(*seed as u32);
+            if let Some(parent) = parent {
+                groups.insert(*parent as u32);
             }
             groups
         })
@@ -474,7 +423,7 @@ fn chunking_contexts(
     Some(
         (0..count)
             .map(|index| {
-                if entry_seeds[index].is_some() {
+                if entry_parents[index].is_some() {
                     return Some(vec![available[index].clone()]);
                 }
                 has_contexts(index).then(|| {
@@ -553,7 +502,7 @@ fn remove_available<'a, M: Copy + Eq + Hash>(
 mod tests {
     use turbo_bitset::Bitset;
 
-    use super::{chunking_contexts, remove_available, resolve_seeds};
+    use super::{chunking_contexts, remove_available};
 
     fn set(bits: &[u32]) -> Bitset {
         let mut set = Bitset::new();
@@ -574,7 +523,7 @@ mod tests {
             .collect()
     }
 
-    /// [`chunking_contexts`] without entry seeds.
+    /// [`chunking_contexts`] without nested entries.
     fn async_contexts(
         is_async: &[bool],
         may_be_in_async_module: &[bool],
@@ -593,8 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn entry_seeds_are_not_transitive_but_reach_async_children() {
-        // 0: entry, 1: entry seeded with 0, 2: entry seeded with 1, 3: async child of 2
+    fn entry_parents_are_not_transitive_but_reach_async_children() {
+        // 0: entry, 1: nested in 0, 2: nested in 1, 3: async child of 2
         for nested_async_availability in [true, false] {
             let contexts = chunking_contexts(
                 &[false, false, false, true],
@@ -615,26 +564,6 @@ mod tests {
                 ]
             );
         }
-    }
-
-    #[test]
-    fn ignores_unusable_entry_seeds() {
-        let mut seeds = vec![None; 6];
-        resolve_seeds(
-            &mut seeds,
-            [
-                (Some(1), Some(0)),
-                (Some(1), Some(0)), // repeated
-                (Some(2), Some(0)),
-                (Some(2), Some(1)), // contradicts the previous one
-                (Some(2), Some(0)),
-                (Some(3), Some(3)), // itself
-                (Some(4), None),    // the seed doesn't exist
-                (None, Some(0)),    // the entry doesn't exist
-            ]
-            .into_iter(),
-        );
-        assert_eq!(seeds, vec![None, Some(0), None, None, None, None]);
     }
 
     #[test]
