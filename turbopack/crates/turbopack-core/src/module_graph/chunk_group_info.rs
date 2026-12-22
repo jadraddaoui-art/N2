@@ -46,8 +46,9 @@ pub struct ModuleIdentHashesByChunkGroups(Vec<ModulesInChunkGroups>);
 
 /// The identity of a chunk group, independent of its index in the [`ChunkGroupInfo`].
 ///
-/// The interned [`ChunkGroupIdentity`] of the chunk group's kind and entry modules, and for a
-/// merged chunk group its merge tag and the identity of its parent (see `chunk_group_ident`).
+/// The interned [`ChunkGroupIdentity`] of the chunk group's kind and entry modules, for a merged
+/// chunk group its merge tag, and for a merged chunk group or a nested entry the identity of its
+/// parent (see `chunk_group_ident`).
 /// Chunk group indices shift whenever a chunk group is added or removed earlier in the order; an
 /// identity doesn't, so task inputs that name chunk groups use identities. A
 /// [`ChunkGroupIdentity`] is interned by its inputs through `chunk_group_identity`, so two chunk
@@ -316,14 +317,15 @@ pub async fn chunk_group_ident_set_of_indices(
 
 type ChunkGroupEntryModule = ResolvedVc<Box<dyn Module>>;
 
-/// Builds the identity of the chunk group `key`. `parent` is the identity of the parent of a
-/// merged chunk group and must be `None` otherwise.
+/// Builds the identity of the chunk group `key`. `parent` is the identity of the chunk group's
+/// parent (see [`ChunkGroupKey::parent`]) and must be `None` when it has none.
 async fn chunk_group_ident(
     key: &ChunkGroupKey,
     parent: Option<ChunkGroupIdent>,
 ) -> Result<ChunkGroupIdent> {
     let (kind, modules, merge_tag): (RcStr, &[ChunkGroupEntryModule], Option<&RcStr>) = match key {
         ChunkGroupKey::Entry(entries) => (rcstr!("entry"), entries, None),
+        ChunkGroupKey::NestedEntry { entries, .. } => (rcstr!("nested entry"), entries, None),
         ChunkGroupKey::Async(module) => (rcstr!("async"), std::slice::from_ref(module), None),
         ChunkGroupKey::Isolated(module) => (rcstr!("isolated"), std::slice::from_ref(module), None),
         ChunkGroupKey::IsolatedMerged { merge_tag, .. } => {
@@ -372,6 +374,8 @@ pub fn chunk_group_ident_hash(ident: &str) -> u64 {
 pub enum ChunkGroupKind {
     /// See [`ChunkGroup::Entry`].
     Entry,
+    /// See [`ChunkGroup::NestedEntry`].
+    NestedEntry { parent: usize },
     /// See [`ChunkGroup::Async`].
     Async(ResolvedVc<Box<dyn Module>>),
     /// See [`ChunkGroup::Isolated`].
@@ -392,10 +396,13 @@ pub enum ChunkGroupKind {
 
 impl ChunkGroupKind {
     /// The [`ChunkGroup::key`] of the chunk group, unless that key consists of its entries
-    /// ([`ChunkGroupKind::Entry`] and [`ChunkGroupKind::SharedMultiple`]).
+    /// ([`ChunkGroupKind::Entry`], [`ChunkGroupKind::NestedEntry`] and
+    /// [`ChunkGroupKind::SharedMultiple`]).
     pub fn key(&self) -> Option<ChunkGroupKey> {
         Some(match self {
-            ChunkGroupKind::Entry | ChunkGroupKind::SharedMultiple => return None,
+            ChunkGroupKind::Entry
+            | ChunkGroupKind::NestedEntry { .. }
+            | ChunkGroupKind::SharedMultiple => return None,
             ChunkGroupKind::Async(module) => ChunkGroupKey::Async(*module),
             ChunkGroupKind::Isolated(module) => ChunkGroupKey::Isolated(*module),
             ChunkGroupKind::IsolatedMerged { parent, merge_tag } => ChunkGroupKey::IsolatedMerged {
@@ -417,6 +424,9 @@ impl From<&ChunkGroup> for ChunkGroupKind {
     fn from(chunk_group: &ChunkGroup) -> Self {
         match chunk_group {
             ChunkGroup::Entry(_) => ChunkGroupKind::Entry,
+            ChunkGroup::NestedEntry { parent, .. } => {
+                ChunkGroupKind::NestedEntry { parent: *parent }
+            }
             ChunkGroup::Async(module) => ChunkGroupKind::Async(*module),
             ChunkGroup::Isolated(module) => ChunkGroupKind::Isolated(*module),
             ChunkGroup::IsolatedMerged {
@@ -709,19 +719,19 @@ impl ChunkGroupInfo {
     #[turbo_tasks::function]
     pub async fn chunk_group_idents(&self) -> Result<Vc<ChunkGroupIdents>> {
         let keys = &self.chunk_group_keys;
-        // Merged chunk groups need their parent's identity, so they are resolved afterwards.
-        let mut idents =
-            keys.iter()
-                .map(async |key| {
-                    Ok(match key {
-                        ChunkGroupKey::IsolatedMerged { .. }
-                        | ChunkGroupKey::SharedMerged { .. } => None,
-                        key => Some(chunk_group_ident(key, None).await?),
-                    })
+        // Merged chunk groups and nested entries need their parent's identity, so they are resolved
+        // afterwards.
+        let mut idents = keys
+            .iter()
+            .map(async |key| {
+                Ok(match key.parent() {
+                    Some(_) => None,
+                    None => Some(chunk_group_ident(key, None).await?),
                 })
-                .try_join()
-                .await?;
-        // A parent can be merged itself, so repeat until every merged chunk group is resolved.
+            })
+            .try_join()
+            .await?;
+        // A parent can have a parent itself, so repeat until every chunk group is resolved.
         loop {
             let mut pending = false;
             let mut progress = false;
@@ -729,12 +739,10 @@ impl ChunkGroupInfo {
                 if idents[index].is_some() {
                     continue;
                 }
-                let (ChunkGroupKey::IsolatedMerged { parent, .. }
-                | ChunkGroupKey::SharedMerged { parent, .. }) = key
-                else {
+                let Some(parent) = key.parent() else {
                     continue;
                 };
-                match idents.get(**parent as usize).copied().flatten() {
+                match idents.get(*parent as usize).copied().flatten() {
                     Some(parent) => {
                         idents[index] = Some(chunk_group_ident(key, Some(parent)).await?);
                         progress = true;
@@ -746,7 +754,7 @@ impl ChunkGroupInfo {
                 break;
             }
             if !progress {
-                bail!("the parent of a merged chunk group is unknown or merged in a cycle");
+                bail!("the parent of a chunk group is unknown or part of a cycle");
             }
         }
         Ok(Vc::cell(idents.into_iter().flatten().collect()))
@@ -988,6 +996,17 @@ pub enum ChunkGroupEntry {
         modules: Vec<ResolvedVc<Box<dyn Module>>>,
         heuristics: EntryHeuristics,
     },
+    /// Like `Entry`, but always chunked with exactly the chunk group of `parent` available, i.e.
+    /// with `AvailabilityInfo::root().with_chunk_group(.., parent)`. No reference connects the two
+    /// entries, so the module graph can't find this out by itself.
+    ///
+    /// `parent` must be an `Entry` or `NestedEntry` that is also registered as an entry of its own
+    /// in the same `ModuleGraph`. Computing the [`ChunkGroupInfo`] fails otherwise.
+    NestedEntry {
+        parent: Box<ChunkGroupEntry>,
+        modules: Vec<ResolvedVc<Box<dyn Module>>>,
+        heuristics: EntryHeuristics,
+    },
     Async(ResolvedVc<Box<dyn Module>>),
     Isolated(ResolvedVc<Box<dyn Module>>),
     IsolatedMerged {
@@ -1004,12 +1023,16 @@ pub enum ChunkGroupEntry {
     },
 }
 impl ChunkGroupEntry {
+    /// The entry modules of the chunk group itself, without those of its parent.
     pub fn entries(&self) -> impl Iterator<Item = ResolvedVc<Box<dyn Module>>> + '_ {
         match self {
             Self::Async(e) | Self::Isolated(e) | Self::Shared(e) => {
                 Either::Left(std::iter::once(*e))
             }
             Self::Entry {
+                modules: entries, ..
+            }
+            | Self::NestedEntry {
                 modules: entries, ..
             }
             | Self::IsolatedMerged { entries, .. }
@@ -1025,6 +1048,15 @@ pub enum ChunkGroup {
     /// The entry chunk group of the compilation, e.g. src/index.js for a SPA, or app/foo/page.js
     /// for Next.js.
     Entry(Vec<ResolvedVc<Box<dyn Module>>>),
+    /// An entry chunk group that is always chunked with exactly the entry chunk group `parent`
+    /// available, e.g. a page that is only loaded after a shared app entry. See
+    /// [`ChunkGroupEntry::NestedEntry`].
+    ///
+    /// The same modules as an `Entry`, or below another parent, are a different chunk group.
+    NestedEntry {
+        parent: usize,
+        entries: Vec<ResolvedVc<Box<dyn Module>>>,
+    },
     /// An async chunk group. Corresponds to an incoming [ChunkingType::Async] reference
     Async(ResolvedVc<Box<dyn Module>>),
     /// An isolated chunk group. Corresponds to an incoming [ChunkingType::Isolated] reference with
@@ -1057,7 +1089,7 @@ pub enum ChunkGroup {
 
 impl ChunkGroup {
     /// Returns the parent group when this chunk group is a merged group. In that case `entries()`
-    /// are in unspecified order.
+    /// are in unspecified order. A [`ChunkGroup::NestedEntry`] is not merged, so it returns `None`.
     pub fn get_merged_parent(&self) -> Option<usize> {
         match self {
             ChunkGroup::IsolatedMerged { parent, .. } | ChunkGroup::SharedMerged { parent, .. } => {
@@ -1077,6 +1109,7 @@ impl ChunkGroup {
             | ChunkGroup::Shared(e)
             | ChunkGroup::Collected(e) => Either::Left(std::iter::once(*e)),
             ChunkGroup::Entry(entries)
+            | ChunkGroup::NestedEntry { entries, .. }
             | ChunkGroup::IsolatedMerged { entries, .. }
             | ChunkGroup::SharedMultiple(entries)
             | ChunkGroup::SharedMerged { entries, .. } => Either::Right(entries.iter().copied()),
@@ -1092,6 +1125,10 @@ impl ChunkGroup {
     pub fn key(&self) -> ChunkGroupKey {
         match self {
             ChunkGroup::Entry(entries) => ChunkGroupKey::Entry(entries.clone()),
+            ChunkGroup::NestedEntry { parent, entries } => ChunkGroupKey::NestedEntry {
+                parent: ChunkGroupId::from(*parent),
+                entries: entries.clone(),
+            },
             ChunkGroup::Async(module) => ChunkGroupKey::Async(*module),
             ChunkGroup::Isolated(module) => ChunkGroupKey::Isolated(*module),
             ChunkGroup::Worker(module) => ChunkGroupKey::Worker(*module),
@@ -1121,6 +1158,7 @@ impl ChunkGroup {
             | ChunkGroup::Shared(_)
             | ChunkGroup::Collected(_) => 1,
             ChunkGroup::Entry(entries)
+            | ChunkGroup::NestedEntry { entries, .. }
             | ChunkGroup::IsolatedMerged { entries, .. }
             | ChunkGroup::SharedMultiple(entries)
             | ChunkGroup::SharedMerged { entries, .. } => entries.len(),
@@ -1131,6 +1169,15 @@ impl ChunkGroup {
         Ok(match self {
             ChunkGroup::Entry(entries) => format!(
                 "ChunkGroup::Entry({:?})",
+                entries
+                    .iter()
+                    .map(|m| m.ident().to_string())
+                    .try_join()
+                    .await?
+            ),
+            ChunkGroup::NestedEntry { parent, entries } => format!(
+                "ChunkGroup::NestedEntry({}, {:?})",
+                Box::pin(chunk_group_at(chunk_groups, *parent)?.debug_str(chunk_groups)).await?,
                 entries
                     .iter()
                     .map(|m| m.ident().to_string())
@@ -1203,6 +1250,10 @@ impl ChunkGroup {
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Encode, Decode)]
 pub enum ChunkGroupKey {
     Entry(Vec<ResolvedVc<Box<dyn Module>>>),
+    NestedEntry {
+        parent: ChunkGroupId,
+        entries: Vec<ResolvedVc<Box<dyn Module>>>,
+    },
     Async(ResolvedVc<Box<dyn Module>>),
     Isolated(ResolvedVc<Box<dyn Module>>),
     Worker(ResolvedVc<Box<dyn Module>>),
@@ -1221,25 +1272,52 @@ pub enum ChunkGroupKey {
 }
 
 impl ChunkGroupKey {
+    /// The parent that is part of this chunk group's identity: the chunk group a merged chunk group
+    /// was merged in, or the entry a nested entry is nested in.
+    pub fn parent(&self) -> Option<ChunkGroupId> {
+        match self {
+            ChunkGroupKey::NestedEntry { parent, .. }
+            | ChunkGroupKey::IsolatedMerged { parent, .. }
+            | ChunkGroupKey::SharedMerged { parent, .. } => Some(*parent),
+            ChunkGroupKey::Entry(_)
+            | ChunkGroupKey::Async(_)
+            | ChunkGroupKey::Isolated(_)
+            | ChunkGroupKey::Worker(_)
+            | ChunkGroupKey::Shared(_)
+            | ChunkGroupKey::SharedMultiple(_)
+            | ChunkGroupKey::Collected(_) => None,
+        }
+    }
+
     /// A stable identity of this chunk group, independent of the module graph it was discovered
     /// in.
     ///
     /// The result contains only module idents and merge tags, never a [`ChunkGroupId`], which is
     /// an index into one [`ChunkGroupInfo`] and denotes an unrelated chunk group in another: the
-    /// parent of a merged chunk group is resolved through `keys` and rendered recursively.
+    /// parent of a merged chunk group or nested entry is resolved through `keys` and rendered
+    /// recursively.
     ///
     /// [`crate::chunk::available_chunk_groups::AvailableChunkGroups::hash`] derives output file
     /// names from this (through [`ChunkGroupInfo::chunk_group_ident_hashes`]), so two chunk groups
     /// must render equally exactly when they are the same chunk group. Changing the rendering
     /// renames assets; adding anything graph-local to it is a correctness bug.
     ///
-    /// Errors when the parent of a merged chunk group is not in `keys`. That happens when the
+    /// Errors when the parent of a chunk group is not in `keys`. That happens when the
     /// key comes from a different (e.g. newer) [`ChunkGroupInfo`] than `keys`, which is transient
     /// with eventual consistency.
     pub async fn ident_str(&self, keys: &OrderedAutoSet<ChunkGroupKey>) -> Result<String> {
         Ok(match self {
             ChunkGroupKey::Entry(entries) => format!(
                 "Entry({:?})",
+                entries
+                    .iter()
+                    .map(|m| m.ident().to_string())
+                    .try_join()
+                    .await?
+            ),
+            ChunkGroupKey::NestedEntry { parent, entries } => format!(
+                "NestedEntry {{ parent: {}, entries: {:?} }}",
+                Box::pin(Self::parent_key(keys, parent.0 as usize)?.ident_str(keys)).await?,
                 entries
                     .iter()
                     .map(|m| m.ident().to_string())
@@ -1261,7 +1339,7 @@ impl ChunkGroupKey {
             ChunkGroupKey::IsolatedMerged { parent, merge_tag } => {
                 format!(
                     "IsolatedMerged {{ parent: {}, merge_tag: {:?} }}",
-                    Box::pin(Self::merged_parent(keys, parent.0 as usize)?.ident_str(keys)).await?,
+                    Box::pin(Self::parent_key(keys, parent.0 as usize)?.ident_str(keys)).await?,
                     merge_tag
                 )
             }
@@ -1279,7 +1357,7 @@ impl ChunkGroupKey {
             ChunkGroupKey::SharedMerged { parent, merge_tag } => {
                 format!(
                     "SharedMerged {{ parent: {}, merge_tag: {:?} }}",
-                    Box::pin(Self::merged_parent(keys, parent.0 as usize)?.ident_str(keys)).await?,
+                    Box::pin(Self::parent_key(keys, parent.0 as usize)?.ident_str(keys)).await?,
                     merge_tag
                 )
             }
@@ -1295,16 +1373,12 @@ impl ChunkGroupKey {
         self.ident_str(keys).await
     }
 
-    /// The parent key of a merged chunk group. `parent` can be out of range when the merged key
+    /// The key of a chunk group's parent. `parent` can be out of range when the key that names it
     /// comes from a different [`ChunkGroupInfo`] than `keys`, so this is an error, not a panic.
-    fn merged_parent(
-        keys: &OrderedAutoSet<ChunkGroupKey>,
-        parent: usize,
-    ) -> Result<&ChunkGroupKey> {
+    fn parent_key(keys: &OrderedAutoSet<ChunkGroupKey>, parent: usize) -> Result<&ChunkGroupKey> {
         keys.get_index(parent).with_context(|| {
             format!(
-                "parent chunk group {parent} of a merged chunk group is not a known chunk group \
-                 ({} chunk groups)",
+                "parent chunk group {parent} is not a known chunk group ({} chunk groups)",
                 keys.len()
             )
         })
@@ -1371,6 +1445,54 @@ fn isolated_merged_chunk_group_parents(
         .collect()
 }
 
+/// Errors when the parent of a nested entry in `entry_keys` isn't one of `entry_keys` itself, or
+/// isn't an entry. No module would be assigned to such a parent, although it has a chunk group.
+async fn check_nested_entry_parents(
+    entry_keys: &[ChunkGroupKey],
+    chunk_groups_map: &FxIndexMap<ChunkGroupKey, FxIndexSet<ResolvedVc<Box<dyn Module>>>>,
+) -> Result<()> {
+    if let Some(entries) = find_nested_entry_without_parent(entry_keys, chunk_groups_map) {
+        bail!(
+            "the parent of the nested entry {:?} is not registered as an entry",
+            entries
+                .iter()
+                .map(|m| m.ident().to_string())
+                .try_join()
+                .await?
+        );
+    }
+    Ok(())
+}
+
+/// The modules of the first nested entry [`check_nested_entry_parents`] rejects.
+fn find_nested_entry_without_parent(
+    entry_keys: &[ChunkGroupKey],
+    chunk_groups_map: &FxIndexMap<ChunkGroupKey, FxIndexSet<ResolvedVc<Box<dyn Module>>>>,
+) -> Option<Vec<ResolvedVc<Box<dyn Module>>>> {
+    let mut nested = entry_keys
+        .iter()
+        .filter_map(|key| match key {
+            ChunkGroupKey::NestedEntry { parent, entries } => Some((*parent, entries)),
+            _ => None,
+        })
+        .peekable();
+    // Most graphs have no nested entries, so don't build the set for them.
+    nested.peek()?;
+    let registered = entry_keys.iter().collect::<FxHashSet<_>>();
+    nested
+        .find(|(parent, _)| {
+            !chunk_groups_map
+                .get_index(**parent as usize)
+                .is_some_and(|(key, _)| {
+                    matches!(
+                        key,
+                        ChunkGroupKey::Entry(_) | ChunkGroupKey::NestedEntry { .. }
+                    ) && registered.contains(key)
+                })
+        })
+        .map(|(_, entries)| entries.clone())
+}
+
 pub async fn compute_chunk_group_info(
     graph: &ModuleGraph,
     collected_modules: &ReadRef<CollectedModules>,
@@ -1426,6 +1548,19 @@ pub async fn compute_chunk_group_info(
         ) -> ChunkGroupKey {
             match entry {
                 ChunkGroupEntry::Entry { modules, .. } => ChunkGroupKey::Entry(modules),
+                ChunkGroupEntry::NestedEntry {
+                    parent, modules, ..
+                } => {
+                    let parent = entry_to_chunk_group_id(*parent, chunk_groups_map);
+                    let parent_entry = chunk_groups_map.entry(parent);
+                    let parent_id = parent_entry.index();
+                    parent_entry.or_default();
+
+                    ChunkGroupKey::NestedEntry {
+                        parent: ChunkGroupId::from(parent_id),
+                        entries: modules,
+                    }
+                }
                 ChunkGroupEntry::Async(entry) => ChunkGroupKey::Async(entry),
                 ChunkGroupEntry::Isolated(entry) => ChunkGroupKey::Isolated(entry),
                 ChunkGroupEntry::Shared(entry) => ChunkGroupKey::Shared(entry),
@@ -1470,6 +1605,8 @@ pub async fn compute_chunk_group_info(
             ResolvedVc<Box<dyn Module>>,
             OrderedAutoSet<ChunkGroupKey>,
         > = FxHashMap::default();
+        // The key of each of `entries`.
+        let mut entry_keys = Vec::with_capacity(entries.len());
         for &chunk_group in &entries {
             let chunk_group_key =
                 entry_to_chunk_group_id(chunk_group.clone(), &mut chunk_groups_map);
@@ -1479,7 +1616,9 @@ pub async fn compute_chunk_group_info(
                     .or_default()
                     .insert(chunk_group_key.clone());
             }
+            entry_keys.push(chunk_group_key);
         }
+        check_nested_entry_parents(&entry_keys, &chunk_groups_map).await?;
 
         // `inherits_from[source]` is the set of chunk groups that inherit heuristics from `source`.
         let mut inherits_from: FxHashMap<u32, Bitset> = FxHashMap::default();
@@ -1782,20 +1921,16 @@ pub async fn compute_chunk_group_info(
 
         let mut worklist: Vec<usize> = Vec::new();
 
-        for chunk_group in &entries {
-            let ChunkGroupEntry::Entry {
-                modules,
-                heuristics,
-            } = chunk_group
+        for (chunk_group, key) in entries.iter().zip(&entry_keys) {
+            let (ChunkGroupEntry::Entry { heuristics, .. }
+            | ChunkGroupEntry::NestedEntry { heuristics, .. }) = chunk_group
             else {
                 continue;
             };
             if heuristics.clusters.is_empty() && !heuristics.high_priority {
                 continue;
             }
-            if let Some(index) =
-                chunk_groups_map.get_index_of(&ChunkGroupKey::Entry(modules.clone()))
-            {
+            if let Some(index) = chunk_groups_map.get_index_of(key) {
                 if clusters[index].is_zero() && !priority_routes.contains(index as u32) {
                     worklist.push(index);
                 }
@@ -1867,6 +2002,10 @@ pub async fn compute_chunk_group_info(
                     .into_iter()
                     .map(|(k, merged_entries)| match k {
                         ChunkGroupKey::Entry(entries) => ChunkGroup::Entry(entries),
+                        ChunkGroupKey::NestedEntry { parent, entries } => ChunkGroup::NestedEntry {
+                            parent: parent.0 as usize,
+                            entries,
+                        },
                         ChunkGroupKey::Async(module) => ChunkGroup::Async(module),
                         ChunkGroupKey::Collected(module) => ChunkGroup::Collected(module),
                         ChunkGroupKey::Isolated(module) => ChunkGroup::Isolated(module),
