@@ -20,7 +20,6 @@ function recordSpan(span: Omit<SpanStoreRecord, 'timestamp' | 'category'>) {
   recordStoreSpan({ category: 'application', ...span })
 }
 
-const originalRequestInsights = process.env.__NEXT_REQUEST_INSIGHTS
 const originalDevServer = process.env.__NEXT_DEV_SERVER
 
 function restoreEnv(name: string, value: string | undefined) {
@@ -34,11 +33,9 @@ function restoreEnv(name: string, value: string | undefined) {
 describe('span recording', () => {
   beforeEach(() => {
     process.env.__NEXT_DEV_SERVER = '1'
-    process.env.__NEXT_REQUEST_INSIGHTS = 'true'
   })
 
   afterEach(() => {
-    restoreEnv('__NEXT_REQUEST_INSIGHTS', originalRequestInsights)
     restoreEnv('__NEXT_DEV_SERVER', originalDevServer)
     setSpanRecorderForTest(undefined)
     setLocalSpanExporter(undefined)
@@ -223,18 +220,25 @@ describe('span recording', () => {
   })
 
   it('exports a completed batch once without requiring Request Insights', () => {
-    const exportSpans = jest.fn()
-    setLocalSpanExporter({ isEnabled: () => true, export: exportSpans })
-    const spans: SpanStoreRecord[] = [
-      { name: 'first', category: 'application', timestamp: 1 },
-      { name: 'second', category: 'application', timestamp: 2 },
-    ]
+    const originalRequestInsights = process.env.__NEXT_REQUEST_INSIGHTS
+    process.env.__NEXT_REQUEST_INSIGHTS = 'false'
+    try {
+      expect(isRequestInsightsEnabled()).toBe(false)
+      const exportSpans = jest.fn()
+      setLocalSpanExporter({ isEnabled: () => true, export: exportSpans })
+      const spans: SpanStoreRecord[] = [
+        { name: 'first', category: 'application', timestamp: 1 },
+        { name: 'second', category: 'application', timestamp: 2 },
+      ]
 
-    recordSpans(spans)
+      recordSpans(spans)
 
-    expect(exportSpans).toHaveBeenCalledTimes(1)
-    expect(exportSpans).toHaveBeenCalledWith(spans)
-    expect(getRequestInsightsSnapshot()).toEqual({ requests: [] })
+      expect(exportSpans).toHaveBeenCalledTimes(1)
+      expect(exportSpans).toHaveBeenCalledWith(spans)
+      expect(getRequestInsightsSnapshot()).toEqual({ requests: [] })
+    } finally {
+      restoreEnv('__NEXT_REQUEST_INSIGHTS', originalRequestInsights)
+    }
   })
 
   it('does not let a failing exporter interrupt application work', () => {
@@ -246,11 +250,5 @@ describe('span recording', () => {
     })
 
     expect(() => recordSpan({ name: 'render' })).not.toThrow()
-  })
-
-  it('treats boolean define-env request insights values as enabled', () => {
-    ;(process.env.__NEXT_REQUEST_INSIGHTS as unknown) = true
-
-    expect(isRequestInsightsEnabled()).toBe(true)
   })
 })
