@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 
 const oldJSHook = require.extensions['.js']
 const extensions = ['.ts', '.cts', '.mts', '.cjs', '.mjs']
+const oldHooks = new Map<string, typeof oldJSHook | undefined>()
 
 export function registerHook(swcOptions: SWCOptions) {
   // lazy require swc since it loads React before even setting NODE_ENV
@@ -28,6 +29,7 @@ export function registerHook(swcOptions: SWCOptions) {
   }
 
   for (const ext of extensions) {
+    oldHooks.set(ext, require.extensions[ext])
     const oldHook = require.extensions[ext] ?? oldJSHook
     require.extensions[ext] = function (mod: any, oldFilename) {
       const _compile = mod._compile
@@ -44,7 +46,15 @@ export function registerHook(swcOptions: SWCOptions) {
 
 export function deregisterHook() {
   require.extensions['.js'] = oldJSHook
-  extensions.forEach((ext) => delete require.extensions[ext])
+  for (const ext of extensions) {
+    const oldHook = oldHooks.get(ext)
+    oldHooks.delete(ext)
+    if (oldHook) {
+      require.extensions[ext] = oldHook
+    } else {
+      delete require.extensions[ext]
+    }
+  }
 }
 
 export function requireFromString(code: string, filename: string) {
