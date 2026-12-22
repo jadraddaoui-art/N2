@@ -4235,6 +4235,7 @@ async function renderToStream(
           },
           maxHeadersLength: reactMaxHeadersLength,
           bootstrapScriptContent,
+          progressiveChunkSize: experimental.progressiveChunkSize,
           bootstrapScripts: [bootstrapScript],
           unstable_externalRuntimeSrc: externalRuntimeSrc,
           formState,
@@ -4384,6 +4385,7 @@ async function renderToStream(
           },
           maxHeadersLength: reactMaxHeadersLength,
           bootstrapScriptContent,
+          progressiveChunkSize: experimental.progressiveChunkSize,
           bootstrapScripts: [bootstrapScript],
           unstable_externalRuntimeSrc: externalRuntimeSrc,
           formState,
@@ -4553,6 +4555,7 @@ async function renderToStream(
             {
               nonce,
               bootstrapScriptContent: errorBootstrapScriptContent,
+              progressiveChunkSize: experimental.progressiveChunkSize,
               bootstrapScripts: [errorBootstrapScript],
               unstable_externalRuntimeSrc: externalRuntimeSrc,
               formState,
@@ -4654,6 +4657,7 @@ async function renderToStream(
               {
                 nonce,
                 bootstrapScriptContent: errorBootstrapScriptContent,
+                progressiveChunkSize: experimental.progressiveChunkSize,
                 bootstrapScripts: [errorBootstrapScript],
                 unstable_externalRuntimeSrc: externalRuntimeSrc,
                 formState,
@@ -9692,6 +9696,7 @@ async function prerenderToStream(
               }
             },
             bootstrapScriptContent,
+            progressiveChunkSize: experimental.progressiveChunkSize,
             bootstrapScripts: [bootstrapScript],
             unstable_externalRuntimeSrc: externalRuntimeSrc,
           }
@@ -10141,6 +10146,7 @@ async function prerenderToStream(
                 onHeaders: finalClientOnHeaders,
                 maxHeadersLength: reactMaxHeadersLength,
                 bootstrapScriptContent,
+                progressiveChunkSize: experimental.progressiveChunkSize,
                 bootstrapScripts: [bootstrapScript],
                 unstable_externalRuntimeSrc: externalRuntimeSrc,
               }
@@ -10428,6 +10434,7 @@ async function prerenderToStream(
               ? `${turbopackBootstrap.scriptContent};${bootstrapScriptContent}`
               : turbopackBootstrap.scriptContent
             : bootstrapScriptContent,
+          progressiveChunkSize: experimental.progressiveChunkSize,
           bootstrapScripts: [bootstrapScript],
           unstable_externalRuntimeSrc: externalRuntimeSrc,
         },
@@ -10761,6 +10768,7 @@ async function prerenderToStream(
                 nonce,
                 // Like the regular prerender, the Turbopack bootstrap is left
                 // out of the shell; see `withTurbopackBootstrap`.
+                progressiveChunkSize: experimental.progressiveChunkSize,
                 bootstrapScripts: [errorBootstrapScript],
                 unstable_externalRuntimeSrc: externalRuntimeSrc,
                 formState,
@@ -11021,6 +11029,7 @@ async function prerenderToStream(
         {
           nonce,
           bootstrapScriptContent: errorBootstrap?.scriptContent,
+          progressiveChunkSize: experimental.progressiveChunkSize,
           bootstrapScripts: [errorBootstrapScript],
           unstable_externalRuntimeSrc: externalRuntimeSrc,
           formState,
