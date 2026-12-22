@@ -1,0 +1,276 @@
+/* eslint-env jest */
+/**
+ * @jest-environment node
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncrementalCache } from '../lib/incremental-cache'
+import type { AppRouteRouteHandlerContext } from './app-route/module'
+import type { WorkStoreContext } from '../async-storage/work-store'
+import type { WorkUnitStore } from '../app-render/work-unit-async-storage.external'
+import { RouteModule } from './route-module'
+import { AppRouteRouteModule } from './app-route/module'
+import { RouteKind } from '../route-kind'
+import { addRequestMeta } from '../request-meta'
+import { createWorkStore } from '../async-storage/work-store'
+import { CloseController } from '../web/web-on-close'
+import { NextRequest } from '../web/spec-extension/request'
+import { revalidateTag } from '../web/spec-extension/revalidate'
+import { workAsyncStorage } from '../app-render/work-async-storage.external'
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+class TestAppRouteModule extends RouteModule<any, any> {
+  constructor(pathname: string, mockManifests: any) {
+    super({
+      definition: {
+        kind: RouteKind.APP_ROUTE,
+        page: `${pathname}/route`,
+        pathname,
+        filename: 'route.js',
+        bundlePath: `app${pathname}/route`,
+      },
+      userland: {},
+      distDir: '.next',
+      relativeProjectDir: '.',
+    })
+    ;(this as unknown as { loadManifests: () => unknown }).loadManifests = () =>
+      mockManifests
+  }
+
+  public override ensureInstrumentationSync() {
+    return {
+      absoluteProjectDir: process.cwd(),
+      instrumentation: undefined,
+    }
+  }
+}
+
+function createMockManifests() {
+  return {
+    buildId: 'test-build',
+    routesManifest: {
+      basePath: '',
+      rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
+      caseSensitive: false,
+    },
+    previewProps: {
+      previewModeId: 'id',
+      previewModeSigningKey: 'sign',
+      previewModeEncryptionKey: 'enc',
+    },
+    prerenderManifest: {
+      routes: {},
+      dynamicRoutes: {},
+    },
+    serverFilesManifest: {
+      config: {
+        deploymentId: '',
+        experimental: {
+          removeUncaughtErrorAndRejectionListeners: false,
+        },
+      },
+    },
+  }
+}
+
+function createReq(url: string): IncomingMessage {
+  return {
+    url,
+    method: 'GET',
+    headers: { host: 'localhost:3000' },
+  } as unknown as IncomingMessage
+}
+
+function createRes(): ServerResponse {
+  return {
+    getHeader: () => undefined,
+    setHeader: () => {},
+  } as unknown as ServerResponse
+}
+
+describe('RouteModule fast preparation & AppRoute lifecycle regressions', () => {
+  it('handles literal-percent static routes without throwing DecodeError in fast and full prepare', () => {
+    const mod = new TestAppRouteModule('/100%', createMockManifests())
+    const fastResult = mod.prepareAppRouteFast(
+      createReq('/100%25'),
+      createRes(),
+      { srcPage: '/100%/route', multiZoneDraftMode: false }
+    )
+    expect(fastResult).toBeDefined()
+    expect(fastResult!.resolvedPathname).toBe('/100%')
+
+    // Force full prepareSync path as well (with cookie header)
+    const reqWithCookie = createReq('/100%25')
+    reqWithCookie.headers.cookie = 'a=1'
+    const fullResult = mod.prepareSync(reqWithCookie, createRes(), {
+      srcPage: '/100%/route',
+      multiZoneDraftMode: false,
+    })
+    expect(fullResult).toBeDefined()
+    expect(fullResult!.resolvedPathname).toBe('/100%')
+  })
+
+  it('preserves CDN nxtP query parameters when fast dynamic match falls back or pathname already matches', () => {
+    const mod = new TestAppRouteModule('/api/[slug]', createMockManifests())
+    const nonMatchingReq = createReq('/external?nxtPslug=hello')
+    const nonMatchingResult = mod.prepareAppRouteFast(
+      nonMatchingReq,
+      createRes(),
+      {
+        srcPage: '/api/[slug]/route',
+        multiZoneDraftMode: false,
+      }
+    )
+    expect(nonMatchingResult).toBeDefined()
+    expect(nonMatchingResult!.params).toEqual({ slug: 'hello' })
+    expect(nonMatchingResult!.resolvedPathname).toBe('/api/hello')
+
+    // Even when the pathname itself matches `/api/[slug]`, CDN `?nxtPslug=...`
+    // must take precedence just like full preparation.
+    const matchingReq = createReq('/api/path?nxtPslug=target')
+    const matchingResult = mod.prepareAppRouteFast(matchingReq, createRes(), {
+      srcPage: '/api/[slug]/route',
+      multiZoneDraftMode: false,
+    })
+    expect(matchingResult).toBeDefined()
+    expect(matchingResult!.params).toEqual({ slug: 'target' })
+    expect(matchingResult!.resolvedPathname).toBe('/api/target')
+  })
+
+  it('computes resolvedPathname from dynamic params rather than a pre-rewrite req.url', () => {
+    const mod = new TestAppRouteModule('/api/[slug]', createMockManifests())
+    const req = createReq('/external')
+    addRequestMeta(req, 'params', { slug: 'target' })
+
+    const result = mod.prepareAppRouteFast(req, createRes(), {
+      srcPage: '/api/[slug]/route',
+      multiZoneDraftMode: false,
+    })
+    expect(result).toBeDefined()
+    expect(result!.params).toEqual({ slug: 'target' })
+    expect(result!.resolvedPathname).toBe('/api/target')
+  })
+
+  it('normalizes dot-segment URLs by falling back to full URL parsing', () => {
+    const mod = new TestAppRouteModule('/api/ping', createMockManifests())
+    const result = mod.prepareAppRouteFast(
+      createReq('/other/../api/ping'),
+      createRes(),
+      { srcPage: '/api/ping/route', multiZoneDraftMode: false }
+    )
+    expect(result).toBeDefined()
+    expect(result!.originalPathname).toBe('/api/ping')
+  })
+
+  it('flushes detached revalidateTag calls before response close on 204 buffered responses', async () => {
+    const revalidatedTags: string[] = []
+    let triggerLateRevalidate: (() => void) | undefined
+    const closeCallbacks: Array<() => void> = []
+    const waitUntilPromises: Array<Promise<unknown>> = []
+
+    const appRouteMod = new AppRouteRouteModule({
+      definition: {
+        kind: RouteKind.APP_ROUTE,
+        page: '/api/late-reval/route',
+        pathname: '/api/late-reval',
+        filename: 'route.js',
+        bundlePath: 'app/api/late-reval/route',
+      },
+      userland: async () => ({
+        generateStaticParams: undefined,
+        GET() {
+          const snap = AsyncLocalStorage.snapshot()
+          triggerLateRevalidate = () => {
+            snap(() => revalidateTag('late-tag', 'max'))
+          }
+          return new Response(null, { status: 204 })
+        },
+      }),
+      distDir: '.next',
+      relativeProjectDir: '.',
+      resolvedPagePath: '/app/api/late-reval/route.ts',
+      nextConfigOutput: undefined,
+    })
+
+    const response = await appRouteMod.handle(
+      new NextRequest('http://localhost:3000/api/late-reval'),
+      {
+        params: undefined,
+        previewProps: {
+          previewModeId: 'id',
+          previewModeSigningKey: 'sign',
+          previewModeEncryptionKey: 'enc',
+        },
+        sharedContext: { buildId: 'test', deploymentId: '' },
+        requestUrl: { pathname: '/api/late-reval', search: '' },
+        renderOpts: {
+          cacheLifeProfiles: {
+            max: { stale: 300, revalidate: 60, expire: 3600 },
+          },
+          experimental: {
+            authInterrupts: false,
+            useCacheTimeout: undefined,
+            durableUseCacheEntries: false,
+          },
+          incrementalCache: {
+            revalidateTag: async (tags: string | string[]) => {
+              revalidatedTags.push(...(Array.isArray(tags) ? tags : [tags]))
+            },
+          } as unknown as IncrementalCache,
+          waitUntil: (p: Promise<unknown>) => {
+            waitUntilPromises.push(p)
+          },
+          onClose: (cb: () => void) => {
+            closeCallbacks.push(cb)
+          },
+          supportsDynamicResponse: true,
+        } as unknown as AppRouteRouteHandlerContext['renderOpts'],
+      }
+    )
+
+    expect(response.status).toBe(204)
+    expect(triggerLateRevalidate).toBeDefined()
+    // Detached async work calls revalidateTag after handler returned, before close.
+    triggerLateRevalidate!()
+    for (const cb of closeCallbacks) cb()
+    await Promise.all(waitUntilPromises)
+
+    expect(revalidatedTags).toContain('late-tag')
+  })
+
+  it('registers onClose eagerly so Edge CloseController does not throw when after() runs after close', async () => {
+    const closeController = new CloseController()
+    const waitUntilPromises: Array<Promise<unknown>> = []
+    const workStore = createWorkStore({
+      page: '/api/edge-after/route',
+      renderOpts: {
+        experimental: {
+          authInterrupts: false,
+          useCacheTimeout: undefined,
+          durableUseCacheEntries: false,
+        },
+        waitUntil: (p: Promise<unknown>) => waitUntilPromises.push(p),
+        onClose: (cb: () => void) => closeController.onClose(cb),
+      } as unknown as WorkStoreContext['renderOpts'],
+      buildId: 'test',
+      deploymentId: '',
+      previouslyRevalidatedTags: [],
+      isPrefetchRequest: false,
+      nonce: undefined,
+    })
+
+    // Request closes before afterContext is ever accessed.
+    closeController.dispatchClose()
+
+    let ran = false
+    workAsyncStorage.run(workStore, () => {
+      workStore.afterContext.after(
+        () => {
+          ran = true
+        },
+        { type: 'request', phase: 'action' } as unknown as WorkUnitStore
+      )
+    })
+    await Promise.all(waitUntilPromises)
+    expect(ran).toBe(true)
+  })
+})
