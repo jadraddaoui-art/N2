@@ -1,0 +1,10 @@
+;[
+  'package.json',
+  'test/unit/require-dirname-computed/concatenated-dep.js',
+  'test/unit/require-dirname-computed/concatenated.js',
+  'test/unit/require-dirname-computed/input.js',
+  'test/unit/require-dirname-computed/joined-dep.js',
+  'test/unit/require-dirname-computed/joined.js',
+  'test/unit/require-dirname-computed/lib/dep.js',
+  'test/unit/require-dirname-computed/lib/index.js',
+]
