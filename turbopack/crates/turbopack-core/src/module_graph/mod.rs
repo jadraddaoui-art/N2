@@ -5339,6 +5339,257 @@ pub mod tests {
         (module.to_string(), groups, needs_entry_group)
     }
 
+    #[turbo_tasks::value(serialization = "skip", eq = "manual", cell = "new")]
+    struct StyleWitnessTestReport {
+        /// For each async chunk group, the chunk groups found to emit its async loader.
+        parents: Vec<(String, Vec<String>)>,
+        /// Async modules that chunking a chunk group emits a loader for, but which the witness
+        /// doesn't list as a child of that chunk group.
+        missed: Vec<(String, String)>,
+    }
+
+    /// Runs the parent witness of the style-groups availability filtering, and compares it with
+    /// the async modules that `chunk_group_content` finds for each chunk group.
+    #[turbo_tasks::function(operation, root)]
+    async fn style_witness_test_report(
+        module_graph: ResolvedVc<ModuleGraph>,
+        modules: Vec<(RcStr, ResolvedVc<Box<dyn Module>>)>,
+    ) -> Result<Vc<StyleWitnessTestReport>> {
+        let names = modules
+            .iter()
+            .map(|(name, module)| (*module, name.clone()))
+            .collect::<FxHashMap<_, _>>();
+        let batching_config = BatchingConfig::new(BatchingConfig::default())
+            .to_resolved()
+            .await?;
+        let batches_graph = module_graph.module_batches(*batching_config).await?;
+        let chunk_groups = module_graph.chunk_group_info().chunk_groups().await?;
+        let async_group_index = chunk_groups
+            .iter()
+            .enumerate()
+            .filter_map(|(index, group)| match group {
+                ChunkGroup::Async(module) => Some((*module, index)),
+                _ => None,
+            })
+            .collect::<FxHashMap<_, _>>();
+        let parents = crate::module_graph::style_groups::async_loader_parents(
+            &batches_graph,
+            &chunk_groups,
+            &async_group_index,
+        )
+        .await?;
+
+        let describe = |index: usize| describe_chunk_group(&chunk_groups, index, &names);
+        let mut report_parents = Vec::new();
+        for (index, parents) in parents.iter().enumerate() {
+            if !matches!(chunk_groups[index], ChunkGroup::Async(_)) {
+                continue;
+            }
+            let mut parents = parents.iter().map(|&p| describe(p)).collect::<Vec<_>>();
+            parents.sort();
+            report_parents.push((describe(index), parents));
+        }
+        report_parents.sort();
+
+        // Chunking only follows the references of collecting modules for the entries it is active
+        // for. The witness follows all of them, so compare with every entry being active.
+        let all_entries = chunk_groups
+            .iter()
+            .filter_map(|group| match group {
+                ChunkGroup::Entry(modules) => Some(modules.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        let availability_info =
+            AvailabilityInfo::root().with_entry_group(ResolvedVc::cell(all_entries));
+
+        let mut missed = Vec::new();
+        for (index, chunk_group) in chunk_groups.iter().enumerate() {
+            let content = crate::chunk::chunk_group::chunk_group_content(
+                module_graph,
+                smallvec::smallvec![chunk_group.clone()],
+                crate::chunk::chunk_group::ChunkGroupContentOptions {
+                    availability_info,
+                    can_split_async: true,
+                    should_merge_modules: false,
+                    batching_config,
+                },
+            )
+            .await?;
+            for module in content.inner.async_modules.iter() {
+                let module = ResolvedVc::upcast::<Box<dyn Module>>(*module);
+                let found = async_group_index
+                    .get(&module)
+                    .is_some_and(|&target| parents[target].contains(&index));
+                if !found {
+                    missed.push((describe(index), names[&module].to_string()));
+                }
+            }
+        }
+
+        Ok(StyleWitnessTestReport {
+            parents: report_parents,
+            missed,
+        }
+        .cell())
+    }
+
+    /// The style-groups availability filtering finds every chunk group that can emit an async
+    /// loader, including through shared references that chunking follows inline, and matches what
+    /// `chunk_group_content` emits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_style_groups_async_loader_parents() {
+        run_turbo_test(async {
+            let test = AsyncAvailabilityTest::new(
+                &[
+                    (
+                        "chunk-p.js",
+                        &["chunk-lazy.js", "chunk-lib.js", "chunk-root.js"],
+                    ),
+                    ("chunk-lib.js", &["chunk-target.js"]),
+                    ("chunk-lazy.js", &["chunk-leaf.js"]),
+                    ("chunk-leaf.js", &["chunk-lazy.js"]),
+                ],
+                &[
+                    ("chunk-p.js", "chunk-lazy.js", "async"),
+                    ("chunk-p.js", "chunk-lib.js", "shared"),
+                    ("chunk-p.js", "chunk-root.js", "async"),
+                    ("chunk-lib.js", "chunk-target.js", "async"),
+                    ("chunk-lazy.js", "chunk-leaf.js", "async"),
+                    ("chunk-leaf.js", "chunk-lazy.js", "async"),
+                ],
+                &["chunk-p.js"],
+                &["chunk-root.js"],
+            )
+            .await?;
+            let report = style_witness_test_report(
+                test.module_graph,
+                test.modules
+                    .iter()
+                    .map(|(name, module)| (name.clone(), *module))
+                    .collect(),
+            )
+            .read_strongly_consistent()
+            .await?;
+            assert_eq!(
+                report.parents,
+                vec![
+                    (
+                        "async chunk-lazy.js".to_string(),
+                        vec![
+                            "async chunk-leaf.js".to_string(),
+                            "entry chunk-p.js".to_string()
+                        ]
+                    ),
+                    (
+                        "async chunk-leaf.js".to_string(),
+                        vec!["async chunk-lazy.js".to_string()]
+                    ),
+                    (
+                        "async chunk-root.js".to_string(),
+                        vec!["entry chunk-p.js".to_string()]
+                    ),
+                    (
+                        // `chunk-lib.js` is chunked inline as part of the entry, so the entry
+                        // emits the loader too, not only the shared chunk group.
+                        "async chunk-target.js".to_string(),
+                        vec![
+                            "entry chunk-p.js".to_string(),
+                            "shared chunk-lib.js".to_string()
+                        ]
+                    ),
+                ]
+            );
+            assert_eq!(report.missed, Vec::<(String, String)>::new());
+            Ok(())
+        })
+        .await;
+    }
+
+    /// Like above, for async loaders behind the other reference types. Chunking follows merged
+    /// shared references and collected modules inline, but not isolated and traced references.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_style_groups_async_loader_parents_by_reference_type() {
+        run_turbo_test(async {
+            let test = AsyncAvailabilityTest::new(
+                &[
+                    (
+                        "chunk-p.js",
+                        &[
+                            "chunk-lazy.js",
+                            "chunk-emitted.js",
+                            "chunk-merged.js",
+                            "chunk-isolated.js",
+                            "chunk-traced.js",
+                        ],
+                    ),
+                    ("chunk-lazy.js", &["collect.js"]),
+                    ("chunk-emitted.js", &["chunk-from-emitted.js"]),
+                    ("chunk-merged.js", &["chunk-from-merged.js"]),
+                    ("chunk-isolated.js", &["chunk-from-isolated.js"]),
+                    ("chunk-traced.js", &["chunk-from-traced.js"]),
+                ],
+                &[
+                    ("chunk-p.js", "chunk-lazy.js", "async"),
+                    ("chunk-p.js", "chunk-emitted.js", "emitted"),
+                    ("chunk-p.js", "chunk-merged.js", "shared-merged"),
+                    ("chunk-p.js", "chunk-isolated.js", "isolated"),
+                    ("chunk-p.js", "chunk-traced.js", "traced"),
+                    ("chunk-lazy.js", "collect.js", "per-entry"),
+                    ("chunk-emitted.js", "chunk-from-emitted.js", "async"),
+                    ("chunk-merged.js", "chunk-from-merged.js", "async"),
+                    ("chunk-isolated.js", "chunk-from-isolated.js", "async"),
+                    ("chunk-traced.js", "chunk-from-traced.js", "async"),
+                ],
+                &["chunk-p.js"],
+                &[],
+            )
+            .await?;
+            let report = style_witness_test_report(
+                test.module_graph,
+                test.modules
+                    .iter()
+                    .map(|(name, module)| (name.clone(), *module))
+                    .collect(),
+            )
+            .read_strongly_consistent()
+            .await?;
+            assert_eq!(report.missed, Vec::<(String, String)>::new());
+            assert_eq!(
+                report.parents,
+                vec![
+                    (
+                        // The collecting module in `chunk-lazy.js` pulls in `chunk-emitted.js`.
+                        "async chunk-from-emitted.js".to_string(),
+                        vec![
+                            "async chunk-lazy.js".to_string(),
+                            "collected chunk-emitted.js".to_string()
+                        ]
+                    ),
+                    (
+                        "async chunk-from-isolated.js".to_string(),
+                        vec!["isolated chunk-isolated.js".to_string()]
+                    ),
+                    (
+                        "async chunk-from-merged.js".to_string(),
+                        vec![
+                            "entry chunk-p.js".to_string(),
+                            "shared merged m of (entry chunk-p.js)".to_string()
+                        ]
+                    ),
+                    (
+                        "async chunk-lazy.js".to_string(),
+                        vec!["entry chunk-p.js".to_string()]
+                    ),
+                    // `chunk-from-traced.js` is never chunked, so it has no async chunk group.
+                ]
+            );
+            Ok(())
+        })
+        .await;
+    }
+
     /// Two pages load the same async module, whose subgraph is disjoint from both pages: the
     /// narrowed availability is identical, so both share one async loader.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
